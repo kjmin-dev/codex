@@ -41,6 +41,78 @@ pub(crate) enum StatusDetailsCapitalization {
     Preserve,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StatusTimerState {
+    started_at: Instant,
+    elapsed_running: Duration,
+    last_resume_at: Instant,
+    is_paused: bool,
+}
+
+impl StatusTimerState {
+    pub(crate) fn running_since(started_at: Instant) -> Self {
+        Self {
+            started_at,
+            elapsed_running: Duration::ZERO,
+            last_resume_at: started_at,
+            is_paused: false,
+        }
+    }
+
+    pub(crate) fn started_at(self) -> Instant {
+        self.started_at
+    }
+
+    pub(crate) fn reanchor_started_at(&mut self, started_at: Instant) {
+        if started_at == self.started_at {
+            return;
+        }
+
+        self.reanchor_started_at_at(started_at, Instant::now());
+    }
+
+    fn reanchor_started_at_at(&mut self, started_at: Instant, now: Instant) {
+        if let Some(earlier_by) = self.started_at.checked_duration_since(started_at) {
+            self.elapsed_running = self.elapsed_duration_at(now).saturating_add(earlier_by);
+            if !self.is_paused {
+                self.last_resume_at = now;
+            }
+            self.started_at = started_at;
+            return;
+        }
+
+        let was_paused = self.is_paused;
+        *self = Self::running_since(started_at);
+        if was_paused {
+            self.pause_at(now);
+        }
+    }
+
+    pub(crate) fn pause_at(&mut self, now: Instant) {
+        if self.is_paused {
+            return;
+        }
+        self.elapsed_running += now.saturating_duration_since(self.last_resume_at);
+        self.is_paused = true;
+    }
+
+    pub(crate) fn resume_at(&mut self, now: Instant) {
+        if !self.is_paused {
+            return;
+        }
+        self.last_resume_at = now;
+        self.is_paused = false;
+    }
+
+    fn elapsed_duration_at(self, now: Instant) -> Duration {
+        let mut elapsed = self.elapsed_running;
+        if !self.is_paused {
+            elapsed += now.saturating_duration_since(self.last_resume_at);
+        }
+        elapsed
+    }
+}
+
 /// Displays a single-line in-progress status with optional wrapped details.
 pub(crate) struct StatusIndicatorWidget {
     /// Animated header text (defaults to "Working").
@@ -52,9 +124,7 @@ pub(crate) struct StatusIndicatorWidget {
     show_interrupt_hint: bool,
     interrupt_binding: Option<KeyBinding>,
 
-    elapsed_running: Duration,
-    last_resume_at: Instant,
-    is_paused: bool,
+    timer: StatusTimerState,
     app_event_tx: AppEventSender,
     frame_requester: FrameRequester,
     animations_enabled: bool,
@@ -90,9 +160,7 @@ impl StatusIndicatorWidget {
             inline_message: None,
             show_interrupt_hint: true,
             interrupt_binding: Some(key_hint::plain(KeyCode::Esc)),
-            elapsed_running: Duration::ZERO,
-            last_resume_at: Instant::now(),
-            is_paused: false,
+            timer: StatusTimerState::running_since(Instant::now()),
 
             app_event_tx,
             frame_requester,
@@ -156,43 +224,41 @@ impl StatusIndicatorWidget {
         self.interrupt_binding = binding;
     }
 
-    pub(crate) fn pause_timer(&mut self) {
-        self.pause_timer_at(Instant::now());
+    /// Re-anchor elapsed time to the start of the active turn.
+    pub(crate) fn set_timer_started_at(&mut self, started_at: Instant) {
+        self.timer.reanchor_started_at(started_at);
     }
 
-    pub(crate) fn resume_timer(&mut self) {
-        self.resume_timer_at(Instant::now());
+    pub(crate) fn timer_state(&self) -> StatusTimerState {
+        self.timer
+    }
+
+    pub(crate) fn restore_timer_state(&mut self, timer: StatusTimerState) {
+        self.timer = timer;
     }
 
     pub(crate) fn pause_timer_at(&mut self, now: Instant) {
-        if self.is_paused {
-            return;
-        }
-        self.elapsed_running += now.saturating_duration_since(self.last_resume_at);
-        self.is_paused = true;
+        self.timer.pause_at(now);
     }
 
     pub(crate) fn resume_timer_at(&mut self, now: Instant) {
-        if !self.is_paused {
+        if !self.timer.is_paused {
             return;
         }
-        self.last_resume_at = now;
-        self.is_paused = false;
+        self.timer.resume_at(now);
         self.frame_requester.schedule_frame();
     }
 
     fn elapsed_duration_at(&self, now: Instant) -> Duration {
-        let mut elapsed = self.elapsed_running;
-        if !self.is_paused {
-            elapsed += now.saturating_duration_since(self.last_resume_at);
-        }
-        elapsed
+        self.timer.elapsed_duration_at(now)
     }
 
+    #[cfg(test)]
     fn elapsed_seconds_at(&self, now: Instant) -> u64 {
         self.elapsed_duration_at(now).as_secs()
     }
 
+    #[cfg(test)]
     pub fn elapsed_seconds(&self) -> u64 {
         self.elapsed_seconds_at(Instant::now())
     }
@@ -252,7 +318,7 @@ impl Renderable for StatusIndicatorWidget {
 
         let mut spans = Vec::with_capacity(5);
         if let Some(indicator) = activity_indicator(
-            Some(self.last_resume_at),
+            Some(self.timer.last_resume_at),
             motion_mode,
             ReducedMotionIndicator::Hidden,
         ) {
@@ -377,8 +443,8 @@ mod tests {
         w.set_interrupt_hint_visible(/*visible*/ false);
 
         // Freeze time-dependent rendering (elapsed + spinner) to keep the snapshot stable.
-        w.is_paused = true;
-        w.elapsed_running = Duration::ZERO;
+        w.timer.is_paused = true;
+        w.timer.elapsed_running = Duration::ZERO;
 
         // Prefix is 4 columns, so a width of 30 yields a content width of 26: one column
         // short of fitting the whole phrase (27 cols), forcing exactly one wrap without ellipsis.
@@ -398,8 +464,8 @@ mod tests {
             crate::tui::FrameRequester::test_dummy(),
             /*animations_enabled*/ false,
         );
-        w.is_paused = true;
-        w.elapsed_running = Duration::ZERO;
+        w.timer.is_paused = true;
+        w.timer.elapsed_running = Duration::ZERO;
 
         let mut terminal = Terminal::new(TestBackend::new(80, 1)).expect("terminal");
         terminal
@@ -423,8 +489,8 @@ mod tests {
             /*animations_enabled*/ false,
         );
         w.set_interrupt_binding(Some(key_hint::plain(KeyCode::F(12))));
-        w.is_paused = true;
-        w.elapsed_running = Duration::ZERO;
+        w.timer.is_paused = true;
+        w.timer.elapsed_running = Duration::ZERO;
 
         let mut terminal = Terminal::new(TestBackend::new(80, 1)).expect("terminal");
         terminal
@@ -444,7 +510,7 @@ mod tests {
         );
 
         let baseline = Instant::now();
-        widget.last_resume_at = baseline;
+        widget.timer = StatusTimerState::running_since(baseline);
 
         let before_pause = widget.elapsed_seconds_at(baseline + Duration::from_secs(5));
         assert_eq!(before_pause, 5);
@@ -456,6 +522,66 @@ mod tests {
         widget.resume_timer_at(baseline + Duration::from_secs(10));
         let after_resume = widget.elapsed_seconds_at(baseline + Duration::from_secs(13));
         assert_eq!(after_resume, before_pause + 3);
+    }
+
+    #[test]
+    fn setting_timer_start_reanchors_elapsed_time() {
+        let (tx_raw, _rx) = unbounded_channel::<AppEvent>();
+        let tx = AppEventSender::new(tx_raw);
+        let mut widget = StatusIndicatorWidget::new(
+            tx,
+            crate::tui::FrameRequester::test_dummy(),
+            /*animations_enabled*/ true,
+        );
+        let now = Instant::now();
+
+        widget.set_timer_started_at(now - Duration::from_secs(90));
+
+        assert_eq!(widget.elapsed_seconds_at(now), 90);
+    }
+
+    #[test]
+    fn setting_timer_start_keeps_paused_timer_paused() {
+        let (tx_raw, _rx) = unbounded_channel::<AppEvent>();
+        let tx = AppEventSender::new(tx_raw);
+        let mut widget = StatusIndicatorWidget::new(
+            tx,
+            crate::tui::FrameRequester::test_dummy(),
+            /*animations_enabled*/ true,
+        );
+        let now = Instant::now();
+        let initial_started_at = now - Duration::from_secs(60);
+        let started_at = now - Duration::from_secs(90);
+        let mut timer = StatusTimerState::running_since(initial_started_at);
+        timer.pause_at(now - Duration::from_secs(30));
+        widget.restore_timer_state(timer);
+
+        widget.set_timer_started_at(started_at);
+        assert_eq!(widget.timer.started_at(), started_at);
+        assert!(widget.timer.is_paused);
+        assert_eq!(widget.elapsed_seconds_at(now), 60);
+    }
+
+    #[test]
+    fn setting_later_timer_start_after_pause_resumes_immediately() {
+        let baseline = Instant::now();
+        let mut timer = StatusTimerState::running_since(baseline);
+        timer.pause_at(baseline + Duration::from_secs(10));
+        timer.resume_at(baseline + Duration::from_secs(20));
+
+        timer.reanchor_started_at_at(
+            baseline + Duration::from_secs(25),
+            baseline + Duration::from_secs(30),
+        );
+
+        assert_eq!(
+            timer.elapsed_duration_at(baseline + Duration::from_secs(30)),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            timer.elapsed_duration_at(baseline + Duration::from_secs(35)),
+            Duration::from_secs(10)
+        );
     }
 
     #[test]

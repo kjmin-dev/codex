@@ -58,10 +58,14 @@ impl ChatWidget {
                 self.on_thread_settings_updated(notification);
             }
             ServerNotification::TurnStarted(notification) => {
-                self.turn_lifecycle.last_turn_id = Some(notification.turn.id);
+                let turn_id = notification.turn.id;
+                let started_at = self
+                    .turn_lifecycle
+                    .started_at_for_turn(&turn_id, notification.turn.started_at);
+                self.turn_lifecycle.last_turn_id = Some(turn_id);
                 self.last_non_retry_error = None;
                 if !matches!(replay_kind, Some(ReplayKind::ResumeInitialMessages)) {
-                    self.on_task_started();
+                    self.on_task_started_at(started_at);
                 }
             }
             ServerNotification::TurnCompleted(notification) => {

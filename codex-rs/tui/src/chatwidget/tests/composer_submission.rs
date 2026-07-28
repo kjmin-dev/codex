@@ -1,5 +1,6 @@
 use super::*;
 use crate::app_event::ConnectorsSnapshot;
+use crate::status_indicator_widget::StatusTimerState;
 use codex_protocol::models::ManagedFileSystemPermissions;
 use codex_protocol::permissions::FileSystemAccessMode;
 use codex_protocol::permissions::FileSystemPath;
@@ -8,6 +9,8 @@ use codex_protocol::permissions::FileSystemSpecialPath;
 use codex_protocol::permissions::NetworkSandboxPolicy;
 use pretty_assertions::assert_eq;
 use std::collections::VecDeque;
+use std::time::Duration;
+use std::time::Instant;
 
 #[tokio::test]
 async fn parent_owned_thread_blocks_all_direct_input_entry_points() {
@@ -1270,6 +1273,10 @@ async fn restore_thread_input_state_applies_running_state_policy() {
         text: "queued history".to_string(),
         text_elements: Vec::new(),
     });
+    let active_turn_id = Some("turn-restore".to_string());
+    let active_turn_started_at = Instant::now() - Duration::from_secs(90);
+    let mut status_timer = StatusTimerState::running_since(active_turn_started_at);
+    status_timer.pause_at(active_turn_started_at + Duration::from_secs(30));
     let input_state = ThreadInputState {
         composer: Some(ThreadComposerState {
             text: "composer draft".to_string(),
@@ -1288,7 +1295,10 @@ async fn restore_thread_input_state_applies_running_state_policy() {
         current_collaboration_mode: chat.current_collaboration_mode.clone(),
         active_collaboration_mask: chat.active_collaboration_mask.clone(),
         task_running: true,
+        status_timer: Some(status_timer),
         agent_turn_running: true,
+        active_turn_id: active_turn_id.clone(),
+        active_turn_started_at: Some(active_turn_started_at),
     };
     chat.restore_thread_input_state(
         Some(input_state.clone()),
@@ -1298,6 +1308,12 @@ async fn restore_thread_input_state_applies_running_state_policy() {
     );
 
     assert!(chat.turn_lifecycle.agent_turn_running);
+    assert_eq!(chat.turn_lifecycle.last_turn_id, active_turn_id);
+    assert_eq!(
+        chat.turn_lifecycle.active_turn_started_at,
+        Some(active_turn_started_at)
+    );
+    assert_eq!(chat.bottom_pane.status_timer_state(), Some(status_timer));
     assert!(chat.turn_lifecycle.sleep_inhibitor.is_turn_running());
     assert!(chat.bottom_pane.is_task_running());
     assert!(chat.input_queue.user_turn_pending_start);
@@ -1306,6 +1322,11 @@ async fn restore_thread_input_state_applies_running_state_policy() {
         .capture_thread_input_state()
         .expect("thread input state");
     assert!(captured_input_state.submit_pending_steers_after_interrupt);
+    assert_eq!(
+        captured_input_state.active_turn_started_at,
+        Some(active_turn_started_at)
+    );
+    assert_eq!(captured_input_state.status_timer, Some(status_timer));
     assert_eq!(
         captured_input_state.safety_buffering_prompt,
         Some(UserMessage::from("buffered prompt"))
@@ -1324,6 +1345,8 @@ async fn restore_thread_input_state_applies_running_state_policy() {
     );
 
     assert!(!chat.turn_lifecycle.agent_turn_running);
+    assert!(chat.turn_lifecycle.active_turn_started_at.is_none());
+    assert!(chat.bottom_pane.status_timer_state().is_none());
     assert!(!chat.turn_lifecycle.sleep_inhibitor.is_turn_running());
     assert!(!chat.bottom_pane.is_task_running());
     assert!(!chat.input_queue.user_turn_pending_start);

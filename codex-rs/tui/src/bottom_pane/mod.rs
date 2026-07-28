@@ -199,6 +199,7 @@ pub(crate) use chat_composer_history::HistoryEntry;
 
 use crate::status_indicator_widget::StatusDetailsCapitalization;
 use crate::status_indicator_widget::StatusIndicatorWidget;
+use crate::status_indicator_widget::StatusTimerState;
 pub(crate) use experimental_features_view::ExperimentalFeatureItem;
 pub(crate) use experimental_features_view::ExperimentalFeaturesView;
 pub(crate) use list_selection_view::SELECTION_TOGGLE_BLOCKED_PREFIX;
@@ -239,6 +240,8 @@ pub(crate) struct BottomPane {
 
     /// Inline status indicator shown above the composer while a task is running.
     status: Option<StatusIndicatorWidget>,
+    /// Timer state retained while the inline status indicator is temporarily hidden.
+    status_timer: Option<StatusTimerState>,
     /// Unified exec session summary source.
     ///
     /// When a status row exists, this summary is mirrored inline in that row;
@@ -300,6 +303,7 @@ impl BottomPane {
             disable_paste_burst,
             is_task_running: false,
             status: None,
+            status_timer: None,
             unified_exec_footer: UnifiedExecFooter::new(),
             pending_input_preview: PendingInputPreview::new(),
             pending_thread_approvals: PendingThreadApprovals::new(),
@@ -503,6 +507,22 @@ impl BottomPane {
 
     pub fn status_widget(&self) -> Option<&StatusIndicatorWidget> {
         self.status.as_ref()
+    }
+
+    pub(crate) fn status_timer_state(&self) -> Option<StatusTimerState> {
+        self.status
+            .as_ref()
+            .map(StatusIndicatorWidget::timer_state)
+            .or(self.status_timer)
+    }
+
+    pub(crate) fn restore_status_timer_state(&mut self, timer: Option<StatusTimerState>) {
+        self.status_timer = timer;
+        if let Some(timer) = timer
+            && let Some(status) = self.status.as_mut()
+        {
+            status.restore_timer_state(timer);
+        }
     }
 
     pub fn skills(&self) -> Option<&Vec<SkillMetadata>> {
@@ -1039,11 +1059,17 @@ impl BottomPane {
         if running {
             if !was_running {
                 if self.status.is_none() {
-                    self.status = Some(StatusIndicatorWidget::new(
+                    let mut status = StatusIndicatorWidget::new(
                         self.app_event_tx.clone(),
                         self.frame_requester.clone(),
                         self.animations_enabled,
-                    ));
+                    );
+                    if let Some(timer) = self.status_timer {
+                        status.restore_timer_state(timer);
+                    } else {
+                        self.status_timer = Some(status.timer_state());
+                    }
+                    self.status = Some(status);
                 }
                 if let Some(status) = self.status.as_mut() {
                     status.set_interrupt_hint_visible(/*visible*/ true);
@@ -1055,6 +1081,7 @@ impl BottomPane {
         } else {
             // Hide the status indicator when a task completes, but keep other modal views.
             self.hide_status_indicator();
+            self.status_timer = None;
         }
     }
 
@@ -1064,23 +1091,52 @@ impl BottomPane {
 
     /// Hide the status indicator while leaving task-running state untouched.
     pub(crate) fn hide_status_indicator(&mut self) {
-        if self.status.take().is_some() {
+        if let Some(status) = self.status.take() {
+            self.status_timer = Some(status.timer_state());
             self.request_redraw();
         }
     }
 
     pub(crate) fn ensure_status_indicator(&mut self) {
         if self.status.is_none() {
-            self.status = Some(StatusIndicatorWidget::new(
+            let mut status = StatusIndicatorWidget::new(
                 self.app_event_tx.clone(),
                 self.frame_requester.clone(),
                 self.animations_enabled,
-            ));
+            );
+            if let Some(timer) = self.status_timer {
+                status.restore_timer_state(timer);
+            } else {
+                self.status_timer = Some(status.timer_state());
+            }
+            self.status = Some(status);
             if let Some(status) = self.status.as_mut() {
                 status.set_interrupt_binding(primary_binding(&self.keymap.chat.interrupt_turn));
             }
             self.sync_status_inline_message();
             self.request_redraw();
+        }
+    }
+
+    pub(crate) fn set_status_timer_started_at(&mut self, started_at: Instant) {
+        if self
+            .status_timer
+            .is_some_and(|timer| timer.started_at() == started_at)
+        {
+            return;
+        }
+
+        if let Some(status) = self.status.as_mut() {
+            status.set_timer_started_at(started_at);
+            self.status_timer = Some(status.timer_state());
+            self.request_redraw();
+            return;
+        }
+
+        if let Some(timer) = self.status_timer.as_mut() {
+            timer.reanchor_started_at(started_at);
+        } else {
+            self.status_timer = Some(StatusTimerState::running_since(started_at));
         }
     }
 
@@ -1608,14 +1664,22 @@ impl BottomPane {
     }
 
     fn pause_status_timer_for_modal(&mut self) {
+        let now = Instant::now();
         if let Some(status) = self.status.as_mut() {
-            status.pause_timer();
+            status.pause_timer_at(now);
+            self.status_timer = Some(status.timer_state());
+        } else if let Some(timer) = self.status_timer.as_mut() {
+            timer.pause_at(now);
         }
     }
 
     fn resume_status_timer_after_modal(&mut self) {
+        let now = Instant::now();
         if let Some(status) = self.status.as_mut() {
-            status.resume_timer();
+            status.resume_timer_at(now);
+            self.status_timer = Some(status.timer_state());
+        } else if let Some(timer) = self.status_timer.as_mut() {
+            timer.resume_at(now);
         }
     }
 
@@ -2554,6 +2618,47 @@ mod tests {
         let area = Rect::new(0, 0, width, height);
         assert_snapshot!(
             "queued_messages_visible_when_status_hidden_snapshot",
+            render_snapshot(&pane, area)
+        );
+    }
+
+    #[test]
+    fn recreated_status_preserves_turn_timer_snapshot() {
+        let (tx_raw, _rx) = unbounded_channel::<AppEvent>();
+        let tx = AppEventSender::new(tx_raw);
+        let mut pane = BottomPane::new(BottomPaneParams {
+            app_event_tx: tx,
+            frame_requester: FrameRequester::test_dummy(),
+            has_input_focus: true,
+            enhanced_keys_supported: false,
+            placeholder_text: "Ask Codex to do anything".to_string(),
+            disable_paste_burst: false,
+            animations_enabled: false,
+            skills: Some(Vec::new()),
+        });
+        let now = Instant::now();
+        let started_at = now - Duration::from_secs(90);
+
+        pane.set_task_running(/*running*/ true);
+        pane.set_status_timer_started_at(started_at);
+        pane.status
+            .as_mut()
+            .expect("status indicator should exist")
+            .pause_timer_at(now);
+        pane.hide_status_indicator();
+        pane.ensure_status_indicator();
+
+        let status = pane
+            .status_widget()
+            .expect("status indicator should be recreated");
+        assert_eq!(status.timer_state().started_at(), started_at);
+        assert_eq!(status.elapsed_seconds(), 90);
+
+        let width = 48;
+        let height = pane.desired_height(width);
+        let area = Rect::new(0, 0, width, height);
+        assert_snapshot!(
+            "recreated_status_preserves_turn_timer_snapshot",
             render_snapshot(&pane, area)
         );
     }

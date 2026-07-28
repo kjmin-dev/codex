@@ -1662,6 +1662,11 @@ impl ChatWidget {
         self.bottom_pane.is_task_running()
     }
 
+    #[cfg(test)]
+    pub(crate) fn active_turn_started_at_for_test(&self) -> Option<Instant> {
+        self.turn_lifecycle.active_turn_started_at
+    }
+
     pub(crate) fn toggle_vim_mode_and_notify(&mut self) {
         let enabled = self.bottom_pane.toggle_vim_enabled();
         let message = if enabled {

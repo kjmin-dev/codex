@@ -332,6 +332,14 @@ impl ChatWidget {
             mention_bindings: draft.mention_bindings,
             pending_pastes: draft.pending_pastes,
         };
+        let (active_turn_id, active_turn_started_at) = if self.turn_lifecycle.agent_turn_running {
+            (
+                self.turn_lifecycle.last_turn_id.clone(),
+                self.turn_lifecycle.active_turn_started_at,
+            )
+        } else {
+            (None, None)
+        };
         Some(ThreadInputState {
             composer: composer.has_content().then_some(composer),
             safety_buffering_prompt: self.safety_buffering_prompt.clone(),
@@ -367,7 +375,10 @@ impl ChatWidget {
             current_collaboration_mode: self.current_collaboration_mode.clone(),
             active_collaboration_mask: self.active_collaboration_mask.clone(),
             task_running: self.bottom_pane.is_task_running(),
+            status_timer: self.bottom_pane.status_timer_state(),
             agent_turn_running: self.turn_lifecycle.agent_turn_running,
+            active_turn_id,
+            active_turn_started_at,
         })
     }
 
@@ -379,14 +390,25 @@ impl ChatWidget {
         let preserve_in_flight_turn = restore_mode.preserve_in_flight_turn;
         let restored_task_running =
             preserve_in_flight_turn && input_state.as_ref().is_some_and(|state| state.task_running);
+        let restored_status_timer = if preserve_in_flight_turn {
+            input_state.as_ref().and_then(|state| state.status_timer)
+        } else {
+            None
+        };
         if let Some(input_state) = input_state {
             self.current_collaboration_mode = input_state.current_collaboration_mode;
             self.active_collaboration_mask = input_state.active_collaboration_mask;
             self.safety_buffering_prompt = input_state.safety_buffering_prompt;
-            self.turn_lifecycle.restore_running(
-                preserve_in_flight_turn && input_state.agent_turn_running,
-                Instant::now(),
-            );
+            if preserve_in_flight_turn && input_state.agent_turn_running {
+                self.turn_lifecycle.last_turn_id = input_state.active_turn_id;
+                self.turn_lifecycle.start(
+                    input_state
+                        .active_turn_started_at
+                        .unwrap_or_else(Instant::now),
+                );
+            } else {
+                self.turn_lifecycle.finish();
+            }
             self.input_queue.user_turn_pending_start =
                 preserve_in_flight_turn && input_state.user_turn_pending_start;
             self.input_queue.submit_pending_steers_after_interrupt =
@@ -446,8 +468,7 @@ impl ChatWidget {
                 UserMessageHistoryRecord::UserMessageText,
             );
         } else {
-            self.turn_lifecycle
-                .restore_running(/*running*/ false, Instant::now());
+            self.turn_lifecycle.finish();
             self.safety_buffering_prompt = None;
             self.input_queue.clear();
             self.restore_composer_state(Default::default());
@@ -455,8 +476,8 @@ impl ChatWidget {
         let effort = self.effective_reasoning_effort();
         self.bottom_pane
             .set_active_reasoning_effort_baseline(effort.as_ref());
-        self.turn_lifecycle
-            .restore_running(self.turn_lifecycle.agent_turn_running, Instant::now());
+        self.bottom_pane
+            .restore_status_timer_state(restored_status_timer);
         self.update_task_running_state();
         if restored_task_running && !self.bottom_pane.is_task_running() {
             self.bottom_pane.set_task_running(/*running*/ true);

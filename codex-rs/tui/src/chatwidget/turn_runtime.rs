@@ -34,6 +34,11 @@ impl ChatWidget {
         self.bottom_pane.set_task_running(
             self.turn_lifecycle.agent_turn_running || self.mcp_startup_status.is_some(),
         );
+        if self.turn_lifecycle.agent_turn_running
+            && let Some(started_at) = self.turn_lifecycle.active_turn_started_at
+        {
+            self.bottom_pane.set_status_timer_started_at(started_at);
+        }
         self.refresh_plan_mode_nudge();
         self.refresh_status_surfaces();
     }
@@ -66,10 +71,15 @@ impl ChatWidget {
 
     // Raw reasoning uses the same flow as summarized reasoning
 
+    #[cfg(test)]
     pub(super) fn on_task_started(&mut self) {
+        self.on_task_started_at(Instant::now());
+    }
+
+    pub(super) fn on_task_started_at(&mut self, started_at: Instant) {
         self.input_queue.user_turn_pending_start = false;
         self.reset_safety_buffering_for_turn_start();
-        self.turn_lifecycle.start(Instant::now());
+        self.turn_lifecycle.start(started_at);
         self.transcript.reset_turn_flags();
         self.adaptive_chunking.reset();
         if self.plan_stream_controller.take().is_some() {
@@ -153,11 +163,7 @@ impl ChatWidget {
                     duration_ms
                         .and_then(|duration_ms| u64::try_from(duration_ms).ok())
                         .map(|duration_ms| duration_ms / 1_000)
-                        .or_else(|| {
-                            self.bottom_pane
-                                .status_widget()
-                                .map(crate::status_indicator_widget::StatusIndicatorWidget::elapsed_seconds)
-                        })
+                        .or_else(|| self.turn_lifecycle.elapsed_seconds_at(Instant::now()))
                 } else {
                     None
                 };

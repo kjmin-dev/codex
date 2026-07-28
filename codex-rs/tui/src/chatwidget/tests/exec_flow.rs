@@ -701,6 +701,44 @@ async fn final_worked_for_uses_cumulative_turn_duration_snapshot() {
 }
 
 #[tokio::test]
+async fn final_worked_for_falls_back_to_durable_turn_timer_snapshot() {
+    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.turn_lifecycle.last_turn_id = Some("turn-1".to_string());
+    chat.on_task_started_at(Instant::now() - Duration::from_secs(125));
+
+    let exec = begin_exec_with_source(
+        &mut chat,
+        "call-1",
+        "echo preparing",
+        ExecCommandSource::Agent,
+    );
+    end_exec(&mut chat, exec, "preparing\n", "", /*exit_code*/ 0);
+    complete_assistant_message(
+        &mut chat,
+        "msg-final",
+        "Final response.",
+        Some(MessagePhase::FinalAnswer),
+    );
+    chat.bottom_pane.hide_status_indicator();
+    chat.bottom_pane.ensure_status_indicator();
+    handle_turn_completed(&mut chat, "turn-1", /*duration_ms*/ None);
+
+    let cells = drain_insert_history(&mut rx);
+    let combined = cells
+        .iter()
+        .map(|lines| lines_to_single_string(lines))
+        .collect::<String>();
+    assert!(
+        combined.contains("Worked for 2m 05s"),
+        "expected final separator to use the durable turn timer, got:\n{combined}"
+    );
+    assert_chatwidget_snapshot!(
+        "final_worked_for_falls_back_to_durable_turn_timer",
+        combined
+    );
+}
+
+#[tokio::test]
 async fn unified_exec_wait_status_header_updates_on_late_command_display() {
     let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.on_task_started();
