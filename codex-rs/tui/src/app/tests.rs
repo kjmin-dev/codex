@@ -128,6 +128,9 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 use tempfile::tempdir;
 use tokio::time;
 
@@ -946,6 +949,10 @@ async fn replay_thread_snapshot_in_progress_turn_restores_running_queue_state() 
         .chat_widget
         .capture_thread_input_state()
         .expect("expected queued follow-up state");
+    let active_turn_started_at = app
+        .chat_widget
+        .active_turn_started_at_for_test()
+        .expect("expected active turn timer");
 
     let (chat_widget, _app_event_tx, _rx, mut new_op_rx) =
         make_chatwidget_manual_with_sender().await;
@@ -971,6 +978,11 @@ async fn replay_thread_snapshot_in_progress_turn_restores_running_queue_state() 
         new_op_rx.try_recv().is_err(),
         "restored queue should stay queued while replayed turn is still running"
     );
+    assert_eq!(
+        app.chat_widget.active_turn_started_at_for_test(),
+        Some(active_turn_started_at),
+        "same-turn replay without started_at should preserve the captured timer"
+    );
 }
 
 #[tokio::test]
@@ -982,10 +994,18 @@ async fn replay_thread_snapshot_in_progress_turn_restores_running_state_without_
     app.chat_widget = chat_widget;
     app.chat_widget.handle_thread_session(session);
 
+    let started_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock should be after the Unix epoch")
+        .as_secs()
+        .saturating_sub(90);
+    let mut turn = test_turn("turn-1", TurnStatus::InProgress, Vec::new());
+    turn.started_at = Some(i64::try_from(started_at).expect("timestamp should fit in i64"));
+
     app.replay_thread_snapshot(
         ThreadEventSnapshot {
             session: None,
-            turns: vec![test_turn("turn-1", TurnStatus::InProgress, Vec::new())],
+            turns: vec![turn],
             events: Vec::new(),
             input_state: None,
         },
@@ -993,6 +1013,49 @@ async fn replay_thread_snapshot_in_progress_turn_restores_running_state_without_
     );
 
     assert!(app.chat_widget.is_task_running_for_test());
+    let restored_started_at = app
+        .chat_widget
+        .active_turn_started_at_for_test()
+        .expect("replayed turn should restore its timer");
+    assert!(
+        Instant::now()
+            .saturating_duration_since(restored_started_at)
+            .as_secs()
+            >= 89,
+        "replayed turn should use the protocol start time"
+    );
+}
+
+#[tokio::test]
+async fn live_turn_started_uses_protocol_start_time() {
+    let (mut chat, _app_event_tx, _rx, _op_rx) = make_chatwidget_manual_with_sender().await;
+    let thread_id = ThreadId::new();
+    let started_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock should be after the Unix epoch")
+        .as_secs()
+        .saturating_sub(90);
+    let mut turn = test_turn("turn-1", TurnStatus::InProgress, Vec::new());
+    turn.started_at = Some(i64::try_from(started_at).expect("timestamp should fit in i64"));
+
+    chat.handle_server_notification(
+        ServerNotification::TurnStarted(TurnStartedNotification {
+            thread_id: thread_id.to_string(),
+            turn,
+        }),
+        /*replay_kind*/ None,
+    );
+
+    let restored_started_at = chat
+        .active_turn_started_at_for_test()
+        .expect("live turn should restore its timer");
+    assert!(
+        Instant::now()
+            .saturating_duration_since(restored_started_at)
+            .as_secs()
+            >= 89,
+        "live turn should use the protocol start time"
+    );
 }
 
 #[tokio::test]
